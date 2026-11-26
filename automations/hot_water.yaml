@@ -1,0 +1,151 @@
+alias: 'Hot Water: Lean Arbitrage, Night Charge & Free Banking'
+description: >-
+  Uses the cheap night tariff for routine heating, banks extra heat during
+  free/surplus energy, uses bitmask API unlocking, and protects peak tariffs.
+  All times, tariffs and temperatures in this file are fictional examples.
+triggers:
+  - trigger: time
+    at: '00:30:00'
+    id: night_start
+  - trigger: time
+    at: '04:30:00'
+    id: night_end
+  - trigger: state
+    entity_id:
+      - input_boolean.free_energy_overdrive
+    to:
+      - 'on'
+    id: free_energy_start
+  - trigger: numeric_state
+    entity_id: sensor.altherma_domestichotwatertank_tank_temperature
+    below: 40
+    id: low_water_mark
+  - trigger: template
+    id: target_reached
+    value_template: >-
+      {% set cur =
+      states('sensor.altherma_domestichotwatertank_tank_temperature') |
+      float(47) %} {% set is_free =
+      is_state('input_boolean.free_energy_overdrive', 'on') %} {% set tgt = 57.0
+      if is_free else 47.0 %} {{ cur >= tgt }}
+  - trigger: state
+    entity_id: input_boolean.dhw_manual_boost
+    id: manual_toggle
+actions:
+  - choose:
+      - conditions:
+          - condition: state
+            entity_id: input_boolean.dhw_system_active
+            state: 'off'
+        sequence:
+          - action: water_heater.set_operation_mode
+            target:
+              entity_id: water_heater.altherma
+            data:
+              operation_mode: 'off'
+          - action: input_boolean.turn_off
+            target:
+              entity_id:
+                - input_boolean.dhw_manual_boost
+                - input_boolean.free_energy_overdrive
+      - conditions:
+          - condition: template
+            value_template: '{{ dhw_current >= dhw_target }}'
+        sequence:
+          - action: water_heater.set_operation_mode
+            target:
+              entity_id: water_heater.altherma
+            data:
+              operation_mode: 'off'
+          - action: input_boolean.turn_off
+            target:
+              entity_id:
+                - input_boolean.dhw_manual_boost
+                - input_boolean.free_energy_overdrive
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ (states('input_boolean.dhw_manual_boost') == 'on' or
+              is_free_energy) }}
+          - condition: template
+            value_template: '{{ dhw_ponr_passed }}'
+        sequence:
+          - action: notify.notify
+            data:
+              message: >-
+                🛑 DHW operation rejected. Requires {{ dhw_hours_needed }}h to
+                heat to {{ dhw_target }}°C, which crosses into the 16:30 Peak
+                Tariff.
+          - action: input_boolean.turn_off
+            target:
+              entity_id:
+                - input_boolean.dhw_manual_boost
+                - input_boolean.free_energy_overdrive
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ (states('input_boolean.dhw_manual_boost') == 'on' and not
+              dhw_ponr_passed) or
+                 (is_free_energy and not dhw_ponr_passed) or
+                 (current_hour_dec >= 0.5 and current_hour_dec < 4.5 and dhw_current < 40.0) }}
+        sequence:
+          - action: water_heater.set_operation_mode
+            target:
+              entity_id: water_heater.altherma
+            data:
+              operation_mode: heat_pump
+          - wait_for_trigger:
+              - trigger: template
+                value_template: >-
+                  {{ (state_attr('water_heater.altherma', 'supported_features')
+                  | int(0)) | bitwise_and(1) == 1 }}
+            timeout:
+              minutes: 45
+            continue_on_timeout: true
+          - action: water_heater.set_temperature
+            target:
+              entity_id: water_heater.altherma
+            data:
+              temperature: '{{ dhw_target }}'
+      - conditions:
+          - condition: template
+            value_template: '{{ not (current_hour_dec >= 0.5 and current_hour_dec < 4.5) }}'
+          - condition: state
+            entity_id: input_boolean.dhw_manual_boost
+            state: 'off'
+          - condition: template
+            value_template: '{{ not is_free_energy }}'
+          - condition: not
+            conditions:
+              - condition: state
+                entity_id: water_heater.altherma
+                state: 'off'
+        sequence:
+          - action: water_heater.set_operation_mode
+            target:
+              entity_id: water_heater.altherma
+            data:
+              operation_mode: 'off'
+mode: single
+variables:
+  current_hour_dec: '{{ now().hour + (now().minute / 60) }}'
+  is_free_energy: '{{ is_state(''input_boolean.free_energy_overdrive'', ''on'') }}'
+  dhw_target: '{{ 57.0 if is_free_energy else 47.0 }}'
+  dhw_current: >-
+    {{ states('sensor.altherma_domestichotwatertank_tank_temperature') |
+    float(47) }}
+  dhw_deficit: '{{ [dhw_target - dhw_current, 0] | max }}'
+  outdoor_temp: '{{ states(''sensor.average_outdoor_temp_24h'') | float(10) }}'
+  dhw_speed: |-
+    {% if outdoor_temp < 5 %}
+      11.0
+    {% elif outdoor_temp >= 12 %}
+      17.0
+    {% else %}
+      14.0
+    {% endif %}
+  dhw_hours_needed: '{{ (dhw_deficit / dhw_speed) | round(2) }}'
+  time_to_peak: '{{ [16.5 - current_hour_dec, 0.0] | max }}'
+  dhw_ponr_passed: >-
+    {{ (current_hour_dec >= 12.5 and current_hour_dec < 16.5) and
+    ((dhw_hours_needed + 0.5) > time_to_peak) }}

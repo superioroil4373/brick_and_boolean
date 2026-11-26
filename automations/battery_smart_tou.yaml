@@ -1,0 +1,382 @@
+alias: 'Battery: Smart Sunsynk TOU (Plan 20:30 · Reassess 04:31 · Review 07:30)'
+description: >-
+  ONE battery automation. 20:30 plans tomorrow from learned data (real evening
+  peak use, real BMS night gain, PV vs daytime+heating load) and asks for
+  approval. 04:31 re-runs the SAME maths on the real post-charge SoC and today's
+  PV, then pushes the daytime Peak Shield (or summer hold). 07:30 reviews the
+  day with Keep / Revert buttons. All times, tariffs and
+  thresholds in this file are fictional examples.
+triggers:
+  - trigger: time
+    at: '20:30:00'
+    id: plan
+  - trigger: time
+    at: '04:31:00'
+    id: reassess
+  - trigger: time
+    at: '07:30:00'
+    id: review
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: plan
+        sequence:
+          - action: persistent_notification.create
+            data:
+              notification_id: sunsynk_battery_plan_log
+              title: 🔋 Energy Briefing & Battery Plan
+              message: >-
+                **Tonight:** SoC now {{ current_soc }}% → ~{{ soc_at_night_start |
+                round(0) }}% by 00:30 {%- if heating_on_now %} (heating running
+                until 23:00){% endif %}.
+
+                **Night charge (14p):** {% if skip_charge %}🌙 Skip: tomorrow's
+                PV covers the day.{% else %}⚡ Target {{ night_target }}%.
+                Expected at 04:30: **~{{ expected_morning_soc }}%** (BMS has
+                added ~{{ learned_gain | round(0) }}% per night recently{% if
+                cold %}, cold cells {{ batt_temp }}°C{% endif %}).{% endif %}
+
+                **Tomorrow:** ☀️ PV {{ pv_kwh }} kWh | ❄️ Heating est. {{
+                predicted_ashp_kwh }} kWh | 🏠 Daytime need after PV: {{
+                daytime_deficit_kwh | round(1) }} kWh
+
+                **Peak Shield (04:30–16:30 floor): {{ peak_shield_soc }}%**:
+                reserves {{ peak_need_kwh | round(1) }} kWh for 16:30–19:30
+                (your 7-day avg {{ peak_hist_kwh | round(2) }} kWh + 20 %
+                margin{% if cold %}, cold derating{% endif %}). Unlocks to 15%
+                at 16:30.
+
+                **Daytime outlook:** {% if day_battery_kwh <= 0 %}Battery starts
+                at or below the shield, so daytime runs on grid (26p). {%- elif
+                hours_on_battery >= 12 %}Battery covers the whole day above the
+                shield. 🎉 {%- else %}Battery reaches the shield around **{{
+                shield_reached_at }}**, then ~{{ grid_daytime_kwh | round(1) }}
+                kWh from grid at 26p.{% endif %}
+
+                💷 Rough cost tomorrow: ~£{{ est_cost | round(2) }} (night
+                charge + daytime grid).
+          - action: notify.notify
+            data:
+              title: 🔋 Battery Plan Ready
+              message: >-
+                {% if skip_charge %}🌙 Skip night charge (PV {{ pv_kwh }}
+                kWh).{% else %}⚡ Charge to {{ night_target }}% (expect ~{{
+                expected_morning_soc }}% by 04:30).{% endif %} Peak Shield {{
+                peak_shield_soc }}% ({{ peak_need_kwh | round(1) }} kWh for
+                16:30–19:30). {% if 0 < hours_on_battery < 12 %}Battery to ~{{
+                shield_reached_at }}, then 26p.{% endif %} Approve?
+              data:
+                tag: sunsynk_battery_plan
+                actions:
+                  - action: APPROVE_BATTERY_PLAN
+                    title: ✅ Approve
+                  - action: OVERRIDE_BATTERY_FORCE_100
+                    title: ⚡ Force 100%
+                  - action: REJECT_BATTERY_PLAN
+                    title: 🚫 Reject
+          - wait_for_trigger:
+              - trigger: event
+                event_type: mobile_app_notification_action
+                event_data:
+                  action: APPROVE_BATTERY_PLAN
+              - trigger: event
+                event_type: mobile_app_notification_action
+                event_data:
+                  action: OVERRIDE_BATTERY_FORCE_100
+              - trigger: event
+                event_type: mobile_app_notification_action
+                event_data:
+                  action: REJECT_BATTERY_PLAN
+            timeout:
+              hours: 2
+            continue_on_timeout: true
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: >-
+                      {{ wait.trigger != none and wait.trigger.event.data.action
+                      == 'APPROVE_BATTERY_PLAN' }}
+                sequence:
+                  - action: notify.notify
+                    data:
+                      message: ⏳ TOU approved. Queuing payload for SolarSynkV3...
+                      data:
+                        tag: sunsynk_battery_plan
+                        alert_once: true
+                  - action: input_text.set_value
+                    target:
+                      entity_id: input_text.solarsynkv3_INVERTER_SERIAL_settings
+                    data:
+                      value: >-
+                        "cap1":"{{ cap1 }}";"sellTime1Pac":"{{ 0 if skip_charge
+                        else 5000 }}";"cap2":"{{ peak_shield_soc
+                        }}";"sellTime2Pac":"5000";"cap3":"{{ peak_shield_soc
+                        }}";"sellTime3Pac":"5000";"cap4":"{{ peak_shield_soc
+                        }}";"sellTime4Pac":"5000";"cap5":"15";"sellTime5Pac":"5000";"cap6":"15";"sellTime6Pac":"1000"
+              - conditions:
+                  - condition: template
+                    value_template: >-
+                      {{ wait.trigger != none and wait.trigger.event.data.action
+                      == 'OVERRIDE_BATTERY_FORCE_100' }}
+                sequence:
+                  - action: notify.notify
+                    data:
+                      message: >-
+                        ⏳ Force 100% approved. Queuing payload for
+                        SolarSynkV3...
+                      data:
+                        tag: sunsynk_battery_plan
+                        alert_once: true
+                  - action: input_text.set_value
+                    target:
+                      entity_id: input_text.solarsynkv3_INVERTER_SERIAL_settings
+                    data:
+                      value: >-
+                        "cap1":"100";"sellTime1Pac":"5000";"cap2":"{{
+                        peak_shield_soc }}";"sellTime2Pac":"5000";"cap3":"{{
+                        peak_shield_soc }}";"sellTime3Pac":"5000";"cap4":"{{
+                        peak_shield_soc
+                        }}";"sellTime4Pac":"5000";"cap5":"15";"sellTime5Pac":"5000";"cap6":"15";"sellTime6Pac":"1000"
+                  - action: number.set_value
+                    target:
+                      entity_id: number.sunsynk_battery_charge_current_limit
+                    data:
+                      value: 100
+            default:
+              - action: notify.notify
+                data:
+                  message: 🛑 Battery plan rejected or timed out. No settings pushed.
+                  data:
+                    tag: sunsynk_battery_plan
+                    alert_once: true
+              - stop: Battery plan rejected or timed out
+          - delay:
+              seconds: 2
+          - wait_template: >-
+              {{ states('input_text.solarsynkv3_INVERTER_SERIAL_settings') | trim ==
+              '' }}
+            timeout:
+              minutes: 6
+            continue_on_timeout: true
+          - if:
+              - condition: template
+                value_template: '{{ wait.completed }}'
+            then:
+              - action: notify.notify
+                data:
+                  title: ✅ Sunsynk Sync Confirmed
+                  message: >-
+                    Sunsynk Cloud accepted the schedule (Night {{ cap1 }}%,
+                    daytime floor {{ peak_shield_soc }}%, 16:30 unlock: 15%).
+                  data:
+                    tag: sunsynk_battery_plan
+                    alert_once: true
+            else:
+              - action: notify.notify
+                data:
+                  title: ⚠️ Sunsynk Sync Failed
+                  message: >-
+                    Payload is still stuck in queue after 6 minutes. Check the
+                    SolarSynkV3 add-on logs or Sunsynk Cloud status.
+                  data:
+                    tag: sunsynk_battery_plan
+                    alert_once: true
+      - conditions:
+          - condition: trigger
+            id: reassess
+        sequence:
+          - if:
+              - condition: template
+                value_template: '{{ summer_hold }}'
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.solarsynkv3_INVERTER_SERIAL_settings
+                data:
+                  value: >-
+                    "cap2":"{{ current_soc | int
+                    }}";"sellTime2Pac":"500";"cap3":"{{ current_soc | int
+                    }}";"sellTime3Pac":"500";"cap4":"{{ current_soc | int
+                    }}";"sellTime4Pac":"500";"cap5":"15";"sellTime5Pac":"5000";"cap6":"15";"sellTime6Pac":"1000"
+            else:
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.solarsynkv3_INVERTER_SERIAL_settings
+                data:
+                  value: >-
+                    "cap2":"{{ peak_shield_soc
+                    }}";"sellTime2Pac":"5000";"cap3":"{{ peak_shield_soc
+                    }}";"sellTime3Pac":"5000";"cap4":"{{ peak_shield_soc
+                    }}";"sellTime4Pac":"5000";"cap5":"15";"sellTime5Pac":"5000";"cap6":"15";"sellTime6Pac":"1000"
+          - action: logbook.log
+            data:
+              name: Battery 04:31 reassessment
+              message: >-
+                Real SoC {{ current_soc | int }}% (BMS added ~{{
+                states('sensor.battery_night_charge_gain') }}%). {{ 'Summer
+                hold' if summer_hold else 'Peak Shield ' ~ peak_shield_soc ~ '%'
+                }}.
+          - delay:
+              seconds: 2
+          - wait_template: >-
+              {{ states('input_text.solarsynkv3_INVERTER_SERIAL_settings') | trim ==
+              '' }}
+            timeout:
+              minutes: 6
+            continue_on_timeout: true
+          - if:
+              - condition: template
+                value_template: '{{ not wait.completed }}'
+            then:
+              - action: notify.notify
+                data:
+                  title: ⚠️ 04:31 Sunsynk Sync Failed
+                  message: >-
+                    Morning TOU reassessment is still stuck in the SolarSynkV3
+                    queue after 6 minutes.
+                  data:
+                    tag: morning_battery_review
+      - conditions:
+          - condition: trigger
+            id: review
+        sequence:
+          - action: notify.notify
+            data:
+              title: ☀️ Daytime Battery Strategy Active
+              message: >-
+                {% if summer_hold %}🌙 Summer Arbitrage: holding at {{
+                current_soc | int }}% (500 W buffer) to maximise solar export,
+                unlocking at 16:30.
+
+                {%- else %}⚡ Winter Split: battery at {{ current_soc | int }}%.
+                {{ usable_kwh }} kWh usable above the {{ peak_shield_soc }}%
+                Peak Shield ({{ peak_need_kwh | round(1) }} kWh kept for 16:30–19:30).
+
+                {%- if hours_on_battery < hours_left_today %} Expect to reach
+                the shield ~{{ shield_reached_at }}, then ~{{ grid_daytime_kwh |
+                round(1) }} kWh at 26p.{% else %} Should last until 16:30. 🎉{%
+                endif %}{% endif %}
+
+                Keep these smart limits, or revert to baseline?
+              data:
+                tag: morning_battery_review
+                actions:
+                  - action: KEEP_SMART_LIMITS
+                    title: ✅ Keep Smart Limits
+                  - action: REVERT_TO_BASELINE
+                    title: ⏪ Revert to Baseline
+          - wait_for_trigger:
+              - trigger: event
+                event_type: mobile_app_notification_action
+                event_data:
+                  action: KEEP_SMART_LIMITS
+              - trigger: event
+                event_type: mobile_app_notification_action
+                event_data:
+                  action: REVERT_TO_BASELINE
+            timeout:
+              hours: 2
+            continue_on_timeout: true
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ wait.trigger != none and wait.trigger.event.data.action ==
+                  'REVERT_TO_BASELINE' }}
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.solarsynkv3_INVERTER_SERIAL_settings
+                data:
+                  value: '"cap2":"75";"sellTime2Pac":"1000";"cap3":"65";"sellTime3Pac":"2000";"cap4":"55";"sellTime4Pac":"1000";"cap5":"15";"sellTime5Pac":"5000";"cap6":"15";"sellTime6Pac":"3000"'
+              - action: notify.notify
+                data:
+                  message: >-
+                    ⏪ Reverted to fixed baseline settings (16:30 peak unlock
+                    preserved).
+                  data:
+                    tag: morning_battery_review
+                    alert_once: true
+            else:
+              - action: notify.notify
+                data:
+                  message: ✅ Smart limits retained for the day.
+                  data:
+                    tag: morning_battery_review
+                    alert_once: true
+mode: restart
+variables:
+  cap_kwh: 9.6
+  floor_soc: 15
+  base_kw: 0.3
+  ashp_running_kw: >-
+    {%- set raw = states('sensor.home_load_avg_30m') | float(0) -%}
+
+    {%- set kw = raw / 1000 if raw > 50 else raw -%}
+
+    {%- if is_state('binary_sensor.heating_call_active', 'on') and kw > 0 -%}{{
+    [[kw - base_kw, 0.5] | max, 3.0] | min | round(2) }}{%- else -%}1.4{%- endif
+    -%}
+  peak_rate: 0.38
+  day_rate: 0.26
+  night_rate: 0.14
+  current_soc: '{{ states(''sensor.sunsynk_battery_soc'') | float(50) }}'
+  batt_temp: '{{ states(''sensor.sunsynk_battery_temperature'') | float(15) | round(0) }}'
+  cold: '{{ batt_temp < 12 }}'
+  usable_factor: '{{ 0.9 if cold else 1.0 }}'
+  now_h: '{{ now().hour + now().minute / 60 }}'
+  is_plan: '{{ now_h >= 12 }}'
+  pv_kwh: >-
+    {{ (states('sensor.solcast_pv_forecast_forecast_tomorrow') if is_plan else
+    states('sensor.solcast_pv_forecast_forecast_today')) | float(0) | round(1)
+    }}
+  predicted_ashp_kwh: '{{ states(''sensor.predicted_ashp_load'') | float(0) | round(1) }}'
+  heating_on_now: '{{ is_state(''binary_sensor.heating_call_active'', ''on'') }}'
+  peak_hist_kwh: '{{ states(''sensor.battery_peak_load_avg_7d'') | float(0) }}'
+  learned_gain: '{{ states(''sensor.battery_night_charge_gain_avg_7d'') | float(40) }}'
+  evening_kwh: >-
+    {{ base_kw * 4 + (ashp_running_kw * ([23.0 - (now().hour + now().minute /
+    60), 0] | max) if heating_on_now else 0) }}
+  soc_at_night_start: '{{ [current_soc - evening_kwh / cap_kwh * 100, floor_soc] | max }}'
+  peak_need_kwh: '{{ ([peak_hist_kwh, base_kw * 3 + 0.3] | max) * 1.2 }}'
+  peak_shield_raw: '{{ floor_soc + peak_need_kwh / (cap_kwh * usable_factor) * 100 }}'
+  daytime_load_kwh: '{{ base_kw * 12 + predicted_ashp_kwh * 0.65 }}'
+  daytime_deficit_kwh: '{{ [daytime_load_kwh - pv_kwh * 0.9, 0] | max }}'
+  night_target_raw: >-
+    {{ floor_soc + (daytime_deficit_kwh + peak_need_kwh) / (cap_kwh *
+    usable_factor) * 100 + 5 }}
+  night_target: '{{ [((night_target_raw / 5) | round(0, ''ceil'') * 5) | int, 100] | min }}'
+  skip_charge: '{{ is_plan and night_target <= soc_at_night_start }}'
+  cap1: >-
+    {{ (soc_at_night_start | round(0, 'ceil') | int) if skip_charge else night_target
+    }}
+  expected_morning_soc: >-
+    {%- if not is_plan -%}{{ current_soc | round(0) | int }}
+
+    {%- elif skip_charge -%}{{ soc_at_night_start | round(0) | int }}
+
+    {%- else -%}{{ [soc_at_night_start + learned_gain, night_target] | min | round(0) |
+    int }}{%- endif -%}
+  peak_shield_soc: >-
+    {{ [[peak_shield_raw | round(0, 'ceil'), floor_soc] | max,
+    [expected_morning_soc, floor_soc] | max, 90] | min | int }}
+  summer_hold: '{{ daytime_deficit_kwh <= 0 }}'
+  outlook_from_h: '{{ 4.5 if is_plan else [now_h, 4.5] | max }}'
+  hours_left_today: '{{ [16.5 - outlook_from_h, 0] | max }}'
+  day_battery_kwh: >-
+    {{ ((expected_morning_soc - peak_shield_soc) / 100 * cap_kwh *
+    usable_factor) | round(2) }}
+  day_avg_kw: '{{ [daytime_deficit_kwh / 12, 0.05] | max }}'
+  hours_on_battery: '{{ ([day_battery_kwh, 0] | max / day_avg_kw) | round(1) }}'
+  shield_reached_at: >-
+    {%- set h = outlook_from_h + hours_on_battery -%}{{ '%02d:%02d' | format(h |
+    int, ((h % 1) * 60) | int) }}
+  grid_daytime_kwh: '{{ [day_avg_kw * hours_left_today - [day_battery_kwh, 0] | max, 0] | max }}'
+  usable_kwh: '{{ [day_battery_kwh, 0] | max | round(1) }}'
+  night_charge_kwh: '{{ [(expected_morning_soc - soc_at_night_start) / 100 * cap_kwh / 0.92, 0] | max }}'
+  peak_grid_kwh: >-
+    {{ [peak_hist_kwh - (peak_shield_soc - floor_soc) / 100 * cap_kwh *
+    usable_factor, 0] | max }}
+  est_cost: >-
+    {{ night_charge_kwh * night_rate + grid_daytime_kwh * day_rate +
+    peak_grid_kwh * peak_rate }}

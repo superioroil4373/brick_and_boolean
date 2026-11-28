@@ -4,7 +4,7 @@
 
 **Bringing a 1930s London house into the 21st century by automating what matters.**
 
-Solar panels, a home battery, a heat pump, hot water, lights and an alarm, all run by [Home Assistant](https://www.home-assistant.io) on a Home Assistant Green. The house makes the routine decisions; the people living in it approve the ones that matter, with one tap on a phone notification.
+Solar panels, a home battery, a heat pump, hot water, lights and security, all run by [Home Assistant](https://www.home-assistant.io) on a Home Assistant Green. The house makes the routine decisions; the people living in it approve the ones that matter, with one tap on a phone notification.
 
 > **Work in progress.** These are the automations running in the house today. The helper sensors they rely on, the heating automation and a few smaller automations are being tidied up and will be added. See [Status](#status).
 
@@ -21,7 +21,7 @@ It was also the start of my journey building with AI coding agents.
 ## How it grew
 
 1. **AI reasoning over the forecasts.** The first automation came a few weeks later. It used the Claude API to reason about the best battery settings for the next day, given the weather and solar production forecasts. That alone meant connecting about four APIs, which wasn't easy.
-2. **Everything else in the house.** Happy with that, I left it alone for a while, then added alarms, lights, celebrations and more.
+2. **Everything else in the house.** Happy with that, I left it alone for a while, then added security, lights, celebrations and more.
 3. **From cloud AI to a local agent.** Building those, I realised the battery didn't need an AI to reason about it: it needed good maths. The battery plan now runs entirely locally. It does the calculation, proposes the settings, and only changes them once someone approves. That was a leap.
 4. **Heating and hot water.** The latest, and still in progress: heating and hot water automations that work alongside the battery one, like two agents coordinating through a set of complex, changing conditions.
 
@@ -36,12 +36,9 @@ This journey is far from over.
 
 ### Also in the house
 
-Home Assistant runs more than energy. Two favourites:
+Home Assistant runs more than energy: lights, celebrations and security too.
 
-- **A night alarm** that gets past Do Not Disturb and speaks a warning out loud on the phone until someone deals with it.
-- **An away alarm** that flashes the lights red, plays a deterrent message through the speakers and sends the robot vacuum to where the movement was detected. A small nod to *Home Alone*.
-
-Security automations are deliberately kept out of this repository: how an alarm decides when to fire is exactly what shouldn't be public.
+Security automations are deliberately kept out of this repository, including how they work: that's exactly what shouldn't be public.
 
 ### How decisions get made
 
@@ -54,7 +51,7 @@ The automations follow the same pattern: **the house proposes, a person approves
 - **Solcast** solar production forecasts
 - **Daikin Altherma** heat pump and hot water tank, with a **Hive** thermostat
 - The **Home Assistant companion app** for actionable notifications
-- Motion sensors, smart lights, speakers and a robot vacuum
+- Motion sensors, smart lights and speakers
 
 ## Using these
 
@@ -70,7 +67,7 @@ These are written for one specific house, so they won't drop straight into anoth
 **Running in the house:**
 - Battery planning, reassessment and review
 - Hot water scheduling
-- Night and away alarms (kept private)
+- Security automations (kept private)
 
 **Coming to this repository:**
 - The heating automation (offset control, approvals, Heat Now, free-energy overdrive, defrost handling)

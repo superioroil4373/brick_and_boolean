@@ -1,0 +1,1241 @@
+alias: 'Heating: Master Smart Climate & Battery Optimization'
+description: >-
+  ONE automation for all heating: proposals (you approve every start),
+  peak/night shutdown prompts, Heat Now, Free Energy, the slow offset
+  controller, defrost response and notification buttons. Shared steps
+  (start/stop/ask/propose) run as internal 'heating_command' events so each is
+  written once. Helpers & sensors live in packages/heating.yaml. All times,
+  tariffs, temperatures, delays and thresholds are fictional examples.
+triggers:
+  - trigger: time_pattern
+    minutes: /30
+    id: routine_eval
+  - trigger: state
+    entity_id: input_boolean.heat_now
+    from: 'off'
+    to: 'on'
+    id: heat_now_on
+  - trigger: state
+    entity_id: input_boolean.heat_now
+    from: 'on'
+    to: 'off'
+    id: heat_now_off
+  - trigger: state
+    entity_id: input_boolean.free_energy_overdrive
+    from: 'off'
+    to: 'on'
+    id: overdrive_on
+  - trigger: state
+    entity_id: input_boolean.free_energy_overdrive
+    from: 'on'
+    to: 'off'
+    id: overdrive_off
+  - trigger: event
+    event_type: timer.finished
+    event_data:
+      entity_id: timer.heating_free_energy
+    id: overdrive_timer_done
+  - trigger: state
+    entity_id: input_boolean.heating_system_active
+    from: 'on'
+    to: 'off'
+    id: master_off
+  - trigger: time
+    at: input_datetime.heating_shutdown_deadline
+    id: shutdown_deadline
+  - trigger: state
+    entity_id: input_boolean.heating_target_override
+    to: null
+    id: override_changed
+  - trigger: state
+    entity_id: input_number.heating_override_target
+    for:
+      seconds: 10
+    id: override_changed
+  - trigger: event
+    event_type: heating_command
+    id: command
+  - trigger: event
+    event_type: mobile_app_notification_action
+    id: notif_action
+  - trigger: time_pattern
+    minutes: 15
+    id: offset_step
+  - trigger: time_pattern
+    minutes: 45
+    id: offset_step
+  - trigger: state
+    entity_id: sensor.heating_offset_cap
+    id: offset_cap
+  - trigger: state
+    entity_id: binary_sensor.heating_defrost_suspected
+    from: 'off'
+    to: 'on'
+    id: defrost
+actions:
+  - choose:
+      # --- start ----------------------------------------------------------
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''command'' and trigger.event.data.op == ''start'' }}'
+        sequence:
+          - variables:
+              reason: '{{ trigger.event.data.reason }}'
+          - if:
+              - condition: state
+                entity_id: input_boolean.heating_system_active
+                state: 'off'
+            then:
+              - action: notify.notify
+                data:
+                  message: >-
+                    ⛔ Heating start ignored ({{ reason }}): master heating
+                    switch is OFF.
+                  data:
+                    tag: heating_proposal
+              - stop: Master switch off
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ states('climate.thermostat') not in ['heat', 'unavailable',
+                  'unknown'] }}
+            then:
+              - action: climate.set_hvac_mode
+                target:
+                  entity_id: climate.thermostat
+                data:
+                  hvac_mode: heat
+                continue_on_error: true
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.thermostat
+            data:
+              temperature: 30
+            continue_on_error: true
+          - wait_template: >-
+              {{ state_attr('climate.thermostat', 'temperature') | float(0) >=
+              28 }}
+            timeout:
+              seconds: 40
+            continue_on_timeout: true
+          - if:
+              - condition: template
+                value_template: '{{ not wait.completed }}'
+            then:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.heat_now
+              - action: notify.notify
+                data:
+                  title: 🚨 Heating Safety Abort
+                  message: >-
+                    The thermostat did not confirm the start in time. Start
+                    aborted ({{ reason }}).
+                  data:
+                    tag: heating_critical_alert
+              - stop: Thermostat did not confirm start
+          - if:
+              - condition: state
+                entity_id: climate.altherma_leaving_water_offset
+                state: 'off'
+            then:
+              - action: climate.set_hvac_mode
+                target:
+                  entity_id: climate.altherma_leaving_water_offset
+                data:
+                  hvac_mode: heat
+                continue_on_error: true
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ states('sensor.heating_start_offset') not in ['unknown',
+                  'unavailable'] }}
+            then:
+              - action: climate.set_temperature
+                target:
+                  entity_id: climate.altherma_leaving_water_offset
+                data:
+                  temperature: '{{ states(''sensor.heating_start_offset'') | int(0) }}'
+                continue_on_error: true
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.heating_last_offset_change
+                data:
+                  timestamp: '{{ as_timestamp(now()) }}'
+          - action: input_text.set_value
+            target:
+              entity_id:
+                - input_text.heating_pending_shutdown
+                - input_text.heating_keep_reason
+                - input_text.heating_proposal_reason
+            data:
+              value: ''
+          - action: notify.notify
+            data:
+              message: >-
+                🔥 Heating ON: {{ reason }} | Target {{
+                states('sensor.heating_dynamic_target') }}°C | Offset {{
+                states('sensor.heating_start_offset') }}
+              data:
+                tag: heating_proposal
+          - stop: Command start done.
+      # --- stop -----------------------------------------------------------
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''command'' and trigger.event.data.op == ''stop'' }}'
+        sequence:
+          - variables:
+              reason: '{{ trigger.event.data.reason }}'
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.thermostat
+            data:
+              temperature: 6
+            continue_on_error: true
+          - wait_template: |-
+              {{ states('climate.thermostat') not in ['unavailable', 'unknown']
+                 and state_attr('climate.thermostat', 'temperature') | float(99) <= 10 }}
+            timeout:
+              seconds: 40
+            continue_on_timeout: true
+          - if:
+              - condition: template
+                value_template: '{{ not wait.completed }}'
+            then:
+              - action: climate.set_hvac_mode
+                target:
+                  entity_id: climate.altherma_leaving_water_offset
+                data:
+                  hvac_mode: 'off'
+                continue_on_error: true
+              - action: notify.notify
+                data:
+                  title: 🚨 Thermostat did not confirm shutdown
+                  message: >-
+                    Heat pump space heating switched OFF directly as a
+                    fail-safe ({{ reason }}).
+                  data:
+                    tag: heating_critical_alert
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.heating_last_stop
+            data:
+              timestamp: '{{ as_timestamp(now()) }}'
+          - action: input_text.set_value
+            target:
+              entity_id:
+                - input_text.heating_pending_shutdown
+                - input_text.heating_keep_reason
+            data:
+              value: ''
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.heat_now
+          - action: notify.notify
+            data:
+              message: '🛑 Heating OFF: {{ reason }}'
+              data:
+                tag: heating_proposal
+          - stop: Command stop done.
+      # --- ask before shutting down -----------------------------------------
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ trig == 'command' and trigger.event.data.op == 'ask_shutdown'
+              }}
+        sequence:
+          - variables:
+              reason: '{{ trigger.event.data.reason }}'
+              title: '{{ trigger.event.data.title }}'
+              message: '{{ trigger.event.data.message }}'
+              deadline_ts: '{{ trigger.event.data.deadline_ts }}'
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.heating_pending_shutdown
+            data:
+              value: '{{ reason }}'
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.heating_shutdown_deadline
+            data:
+              timestamp: '{{ deadline_ts }}'
+          - action: notify.notify
+            data:
+              title: '{{ title }}'
+              message: >-
+                {{ message }} Auto-shutdown at {{ deadline_ts | float(0) |
+                timestamp_custom('%H:%M') }} unless you keep it on.
+              data:
+                tag: heating_critical_alert
+                actions:
+                  - action: SHUTDOWN_HEAT
+                    title: Shut Down
+                  - action: KEEP_HEATING
+                    title: Keep Heating
+          - stop: Command ask_shutdown done.
+      # --- propose a start ----------------------------------------------------
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''command'' and trigger.event.data.op == ''propose'' }}'
+        sequence:
+          - variables:
+              reason: '{{ trigger.event.data.reason }}'
+              message: '{{ trigger.event.data.message }}'
+              kind: '{{ trigger.event.data.kind }}'
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.heating_proposal_reason
+            data:
+              value: '{{ reason[:250] }}'
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.heating_proposal_until
+            data:
+              # A proposal expires after 25 min, or at the start of the peak /
+              # night silence if those come first.
+              timestamp: >-
+                {%- set n = as_timestamp(now()) -%} {%- set exp = n + 1500 -%}
+                {%- set p = as_timestamp(today_at('16:30')) -%} {%- set b =
+                as_timestamp(today_at('23:00')) -%} {%- if n < p and exp > p
+                -%}{%- set exp = p -%} {%- elif n < b and exp > b -%}{%- set exp
+                = b -%}{%- endif -%} {{ exp }}
+          - action: notify.notify
+            data:
+              message: '{{ message }}'
+              data:
+                tag: heating_proposal
+                actions:
+                  - action: APPROVE_HEAT
+                    title: '{{ ''Heat Now'' if kind == ''fog'' else ''Approve'' }}'
+                  - action: REJECT_HEAT
+                    title: '{{ ''Leave Off'' if kind == ''fog'' else ''Reject'' }}'
+          - stop: Command propose done.
+      # --- notification buttons -----------------------------------------------
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ trig == 'notif_action' and trigger.event.data.action in
+              ['APPROVE_HEAT', 'REJECT_HEAT', 'OVERRIDE_HOLD',
+                 'LEAVE_OFF', 'SHUTDOWN_HEAT', 'KEEP_HEATING'] }}
+        sequence:
+          - variables:
+              act: '{{ trigger.event.data.action }}'
+              is_heating: '{{ is_state(''binary_sensor.heating_call_active'', ''on'') }}'
+              proposal_reason: >-
+                {%- set s = states('input_text.heating_proposal_reason') -%} {{
+                '' if s in ['unknown', 'unavailable'] else s }}
+              proposal_valid: |-
+                {{ proposal_reason != '' and
+                   as_timestamp(states('input_datetime.heating_proposal_until'), 0) > as_timestamp(now()) }}
+              pending: >-
+                {%- set s = states('input_text.heating_pending_shutdown') -%} {{
+                '' if s in ['unknown', 'unavailable'] else s }}
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: '{{ act in [''APPROVE_HEAT'', ''OVERRIDE_HOLD''] }}'
+                sequence:
+                  - choose:
+                      - conditions:
+                          - condition: template
+                            value_template: '{{ is_heating }}'
+                        sequence:
+                          - action: notify.notify
+                            data:
+                              message: ℹ️ Heating is already running.
+                              data:
+                                tag: heating_proposal
+                      - conditions:
+                          - condition: template
+                            value_template: '{{ not proposal_valid }}'
+                        sequence:
+                          - action: notify.notify
+                            data:
+                              message: >-
+                                ⌛ That proposal has expired. I'll re-evaluate at
+                                the next check.
+                              data:
+                                tag: heating_proposal
+                    default:
+                      - event: heating_command
+                        event_data:
+                          op: start
+                          reason: 'Approved: {{ proposal_reason }}'
+              - conditions:
+                  - condition: template
+                    value_template: '{{ act in [''REJECT_HEAT'', ''LEAVE_OFF''] }}'
+                sequence:
+                  - action: input_text.set_value
+                    target:
+                      entity_id: input_text.heating_proposal_reason
+                    data:
+                      value: ''
+                  - action: input_datetime.set_datetime
+                    target:
+                      entity_id: input_datetime.heating_proposal_until
+                    data:
+                      timestamp: '{{ as_timestamp(now()) + 2700 }}'
+                  - action: notify.notify
+                    data:
+                      message: >-
+                        🛑 Proposal rejected. No new heating proposals for 45
+                        min.
+                      data:
+                        tag: heating_proposal
+              - conditions:
+                  - condition: template
+                    value_template: '{{ act == ''SHUTDOWN_HEAT'' }}'
+                sequence:
+                  - if:
+                      - condition: template
+                        value_template: '{{ is_heating }}'
+                    then:
+                      - event: heating_command
+                        event_data:
+                          op: stop
+                          reason: >-
+                            You chose Shut Down{{ ' (' ~ pending ~ ')' if
+                            pending else '' }}.
+                      - if:
+                          - condition: template
+                            value_template: '{{ pending == ''peak_battery'' }}'
+                        then:
+                          - action: input_boolean.turn_on
+                            target:
+                              entity_id: input_boolean.heating_peak_paused
+                    else:
+                      - action: notify.notify
+                        data:
+                          message: ℹ️ Heating is already off.
+                          data:
+                            tag: heating_proposal
+              - conditions:
+                  - condition: template
+                    value_template: '{{ act == ''KEEP_HEATING'' }}'
+                sequence:
+                  - if:
+                      - condition: template
+                        value_template: '{{ pending != '''' and is_heating }}'
+                    then:
+                      - action: input_text.set_value
+                        target:
+                          entity_id: input_text.heating_keep_reason
+                        data:
+                          value: '{{ pending }}'
+                      - action: input_text.set_value
+                        target:
+                          entity_id: input_text.heating_pending_shutdown
+                        data:
+                          value: ''
+                      - action: notify.notify
+                        data:
+                          message: >-
+                            🔥 Keeping heating ON. I won't ask about '{{ pending
+                            }}' again this run.
+                          data:
+                            tag: heating_critical_alert
+                    else:
+                      - action: notify.notify
+                        data:
+                          message: >-
+                            ℹ️ Nothing to keep: heating has already stopped. Use
+                            Heat Now to restart.
+                          data:
+                            tag: heating_proposal
+          - stop: Notification action handled.
+      # --- offset controller (feedback loop) ----------------------------------
+      - conditions:
+          - condition: template
+            value_template: '{{ trig in [''offset_step'', ''offset_cap''] }}'
+        sequence:
+          - condition: state
+            entity_id: binary_sensor.heating_call_active
+            state: 'on'
+          - condition: template
+            value_template: >-
+              {{ state_attr('climate.altherma_leaving_water_offset',
+              'temperature') is not none }}
+          - variables:
+              cur_offset: >-
+                {{ state_attr('climate.altherma_leaving_water_offset',
+                'temperature') | int(0) }}
+              cap: '{{ states(''sensor.heating_offset_cap'') | int(0) }}'
+              min_offset: >-
+                {{ state_attr('sensor.heating_offset_cap', 'min_offset') |
+                int(-3) }}
+              overdrive: '{{ is_state(''input_boolean.free_energy_overdrive'', ''on'') }}'
+              hold_minutes: '{{ 45 if overdrive else 75 }}'
+              minutes_since_change: >-
+                {{ ((as_timestamp(now()) -
+                as_timestamp(states('input_datetime.heating_last_offset_change'),
+                0)) / 60) | round(0) }}
+              house: '{{ states(''sensor.house_average_temperature'') | float(17.5) }}'
+              target: >-
+                {%- set t = states('sensor.heating_dynamic_target') |
+                float(19) -%} {{ [22.5, t + 1.0] | max if overdrive else t }}
+              rate_per_h: >-
+                {{ states('sensor.house_temperature_change_60m') | float(0) |
+                round(2) }}
+              outdoor_now: >-
+                {{ states('sensor.altherma_climatecontrol_outdoor_temperature')
+                | float(none) }}
+              outdoor_3h: >-
+                {{ states('sensor.heating_forecast_outdoor_next_3h') |
+                float(outdoor_now if outdoor_now is number else 10) }}
+              forecast_drop: >-
+                {{ ([outdoor_now - outdoor_3h, 0] | max | round(1)) if
+                outdoor_now is number else 0 }}
+              projected: >-
+                {{ (house + rate_per_h * 1.5 - forecast_drop * 0.04) | round(2)
+                }}
+              err_now: '{{ (target - house) | round(2) }}'
+              err_proj: '{{ (target - projected) | round(2) }}'
+              dhw_settled: |-
+                {{ is_state('binary_sensor.altherma_dhw_active', 'off')
+                   and (now() - states.binary_sensor.altherma_dhw_active.last_changed).total_seconds() > 1500 }}
+              can_step: >-
+                {{ trigger.id == 'offset_step' and dhw_settled and
+                minutes_since_change >= hold_minutes }}
+              room: >-
+                {{ states('sensor.coldest_room_temperature') |
+                float(none) }}
+              room_ok: '{{ room is number }}'
+              room_rate: >-
+                {{ states('sensor.coldest_room_temperature_change_60m') | float(0) |
+                round(2) }}
+              room_floor: >-
+                {{ (target - states('input_number.heating_coldest_room_lag') |
+                float(1.0)) | round(2) }}
+              room_proj: >-
+                {{ ((room if room_ok else 99) + ([[room_rate, -0.3] |
+                max, 0.3] | min) * 3 - forecast_drop * 0.14) | round(2) }}
+              room_protect: '{{ room_ok and room_proj < room_floor + 0.3 }}'
+              room_boost: >-
+                {{ room_ok and room_proj < room_floor and room_rate
+                <= 0.05 and house <= target + 0.7 }}
+              base_step: >-
+                {%- if not can_step -%}0 {%- elif err_proj > 0.3 -%}1 {%- elif
+                err_proj < -0.3 -%}-1 {%- elif err_now >= 0.15 and rate_per_h <
+                0.1 -%}1 {%- elif err_now <= -0.25 and rate_per_h > -0.1 -%}-1
+                {%- else -%}0{%- endif -%}
+              step: |-
+                {%- if not can_step -%}0
+                {%- elif room_boost -%}{{ [base_step, 1] | max }}
+                {%- elif room_protect -%}{{ [base_step, 0] | max }}
+                {%- else -%}{{ base_step }}{%- endif -%}
+              new_offset: '{{ [[cur_offset + step, min_offset] | max, cap] | min | int }}'
+          - condition: template
+            value_template: '{{ new_offset != cur_offset }}'
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.altherma_leaving_water_offset
+            data:
+              temperature: '{{ new_offset }}'
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.heating_last_offset_change
+            data:
+              timestamp: '{{ as_timestamp(now()) }}'
+          - action: logbook.log
+            data:
+              name: Heating Offset Controller
+              message: >-
+                Offset {{ cur_offset }} → {{ new_offset }}{{ ' (frost cap)' if
+                trigger.id == 'offset_cap' else '' }} | house {{ house }}°C at
+                {{ rate_per_h }}°C/h, 1.5 h projection {{ projected }}°C vs
+                target {{ target }}°C. Coldest room {{ room }}°C at {{
+                room_rate }}°C/h → {{ room_proj }}°C in 3 h (floor {{
+                room_floor }}°C){{ ' | forecast ' ~ forecast_drop ~ '°C
+                colder' if forecast_drop > 0 else '' }}{{ ' → room boost' if
+                room_boost else (' → room hold' if room_protect else
+                '') }}.
+          - stop: Offset controller done.
+      # --- defrost response ---------------------------------------------------
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''defrost'' }}'
+        sequence:
+          - condition: template
+            value_template: >-
+              {{ state_attr('climate.altherma_leaving_water_offset',
+              'temperature') is not none }}
+          - variables:
+              cur_offset: >-
+                {{ state_attr('climate.altherma_leaving_water_offset',
+                'temperature') | int(0) }}
+              min_offset: >-
+                {{ state_attr('sensor.heating_offset_cap', 'min_offset') |
+                int(-3) }}
+              new_offset: '{{ [cur_offset - 1, min_offset] | max }}'
+              minutes_since_defrost_cut: >-
+                {{ ((as_timestamp(now()) -
+                as_timestamp(states('input_datetime.heating_last_defrost'), 0))
+                / 60) | round(0) }}
+              lwt: '{{ states(''sensor.heating_leaving_water_temperature'') }}'
+              peak: '{{ states(''sensor.leaving_water_max_30m'') }}'
+          - action: counter.increment
+            target:
+              entity_id: counter.heating_defrosts_today
+          - condition: template
+            value_template: '{{ minutes_since_defrost_cut >= 75 and new_offset != cur_offset }}'
+          - action: climate.set_temperature
+            target:
+              entity_id: climate.altherma_leaving_water_offset
+            data:
+              temperature: '{{ new_offset }}'
+          - action: input_datetime.set_datetime
+            target:
+              entity_id:
+                - input_datetime.heating_last_defrost
+                - input_datetime.heating_last_offset_change
+            data:
+              timestamp: '{{ as_timestamp(now()) }}'
+          - action: logbook.log
+            data:
+              name: Heating Defrost Response
+              message: >-
+                Suspected defrost (leaving water {{ peak }} → {{ lwt }}°C).
+                Offset {{ cur_offset }} → {{ new_offset }}.
+          - action: notify.notify
+            data:
+              message: >-
+                ❄️ Suspected defrost (leaving water {{ peak }} → {{ lwt }}°C).
+                Offset lowered {{ cur_offset }} → {{ new_offset }} to ease the
+                compressor. Defrosts today: {{
+                states('counter.heating_defrosts_today') }}.
+              data:
+                tag: heating_defrost
+                alert_once: true
+          - stop: Defrost response done.
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ trig in ['command', 'notif_action', 'offset_step',
+              'offset_cap', 'defrost'] }}
+        sequence:
+          - stop: Not for the main evaluation.
+  # --- daily resets -----------------------------------------------------------
+  - if:
+      - condition: template
+        value_template: '{{ trig == ''routine_eval'' and now().hour == 0 and now().minute < 10 }}'
+    then:
+      - action: input_boolean.turn_off
+        target:
+          entity_id:
+            - input_boolean.spam_guard_solar_skip
+            - input_boolean.spam_guard_abort_skip
+      - action: counter.reset
+        target:
+          entity_id: counter.heating_defrosts_today
+  - if:
+      - condition: template
+        value_template: >-
+          {{ trig == 'routine_eval' and now().hour == 12 and now().minute < 10
+          }}
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.heating_keep_reason
+        data:
+          value: ''
+  # --- switches: Heat Now, Free Energy, master, comfort override --------------
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''heat_now_on'' }}'
+        sequence:
+          - choose:
+              - conditions:
+                  - condition: state
+                    entity_id: input_boolean.heating_system_active
+                    state: 'off'
+                sequence:
+                  - action: notify.notify
+                    data:
+                      message: '⛔ Heat Now ignored: master heating switch is OFF.'
+                      data:
+                        tag: heating_proposal
+                  - action: input_boolean.turn_off
+                    target:
+                      entity_id: input_boolean.heat_now
+              - conditions:
+                  - condition: template
+                    value_template: '{{ is_heating }}'
+                sequence:
+                  - action: notify.notify
+                    data:
+                      message: 'ℹ️ Heat Now: heating is already running.'
+                      data:
+                        tag: heating_proposal
+            default:
+              - event: heating_command
+                event_data:
+                  op: start
+                  reason: Manual Heat Now
+          - stop: Heat Now handled.
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ trig == 'heat_now_off' and trigger.to_state.context.parent_id
+              is none }}
+        sequence:
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ is_heating and
+                  is_state('input_boolean.free_energy_overdrive', 'off') }}
+            then:
+              - event: heating_command
+                event_data:
+                  op: stop
+                  reason: Manual Heat Now switched off.
+          - stop: Heat Now off handled.
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''heat_now_off'' }}'
+        sequence:
+          - stop: Heat Now turned off by a script. Nothing to do.
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''overdrive_on'' }}'
+        sequence:
+          - if:
+              - condition: state
+                entity_id: input_boolean.heating_system_active
+                state: 'off'
+            then:
+              - action: notify.notify
+                data:
+                  message: >-
+                    ⛔ Free Energy Overdrive ignored: master heating switch is
+                    OFF.
+                  data:
+                    tag: heating_proposal
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.free_energy_overdrive
+              - stop: Master off.
+          - action: timer.start
+            target:
+              entity_id: timer.heating_free_energy
+          - if:
+              - condition: template
+                value_template: '{{ not is_heating }}'
+            then:
+              - event: heating_command
+                event_data:
+                  op: start
+                  reason: >-
+                    ⚡ Free Energy Overdrive until {{ (now() +
+                    timedelta(minutes=90)).strftime('%H:%M') }} (tank first via
+                    the hot water automation, then house up to 22.5°C)
+            else:
+              - action: notify.notify
+                data:
+                  message: >-
+                    ⚡ Free Energy Overdrive until {{ (now() +
+                    timedelta(minutes=90)).strftime('%H:%M') }}. Offset ladder
+                    engaged (holding up to 22.5°C).
+                  data:
+                    tag: heating_proposal
+          - stop: Overdrive on handled.
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''overdrive_timer_done'' }}'
+        sequence:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.free_energy_overdrive
+          - stop: Timer finished; overdrive_off hands back to the normal target.
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''overdrive_off'' }}'
+        sequence:
+          - action: timer.cancel
+            target:
+              entity_id: timer.heating_free_energy
+          - if:
+              - condition: template
+                value_template: '{{ is_heating }}'
+            then:
+              - action: notify.notify
+                data:
+                  message: >-
+                    ⚡ Free Energy ended. Heating continues at the normal target
+                    ({{ dynamic_target_temp }}°C); the offset will step down as
+                    the house settles.
+                  data:
+                    tag: heating_proposal
+          - stop: Overdrive off handled.
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''master_off'' }}'
+        sequence:
+          - if:
+              - condition: template
+                value_template: '{{ is_heating }}'
+            then:
+              - event: heating_command
+                event_data:
+                  op: stop
+                  reason: Master heating switch turned off.
+          - stop: Master off handled.
+      - conditions:
+          - condition: template
+            value_template: '{{ trig == ''override_changed'' }}'
+        sequence:
+          - action: notify.notify
+            data:
+              message: >-
+                {% if override_on %}🌡️ Comfort override ON: target {{
+                dynamic_target_temp }}°C (automatic target and holds
+                bypassed).{% else %}🌡️ Comfort override OFF: back to the
+                automatic target ({{ dynamic_target_temp }}°C).{% endif %}
+              data:
+                tag: heating_proposal
+  - condition: state
+    entity_id: input_boolean.free_energy_overdrive
+    state: 'off'
+  - condition: state
+    entity_id: input_boolean.heating_system_active
+    state: 'on'
+  # --- resume after a peak pause ----------------------------------------------
+  - if:
+      - condition: state
+        entity_id: input_boolean.heating_peak_paused
+        state: 'on'
+    then:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {{ current_hour_dec >= 19.5 and current_hour_dec < 23.0 and
+                  not is_heating }}
+            sequence:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.heating_peak_paused
+              - event: heating_command
+                event_data:
+                  op: start
+                  reason: Resuming after the peak pause (battery ran low)
+              - stop: Resumed after peak pause.
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {{ is_heating or current_hour_dec >= 23.0 or current_hour_dec
+                  < 16.5 }}
+            sequence:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.heating_peak_paused
+  # --- while heating: peak and night prompts ----------------------------------
+  - if:
+      - condition: template
+        value_template: '{{ is_heating }}'
+    then:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: '{{ raw_pending != '''' and deadline_ts <= now_ts + 5 }}'
+            sequence:
+              - event: heating_command
+                event_data:
+                  op: stop
+                  reason: No answer to the '{{ raw_pending }}' prompt (timeout).
+              - if:
+                  - condition: template
+                    value_template: '{{ raw_pending == ''peak_battery'' }}'
+                then:
+                  - action: input_boolean.turn_on
+                    target:
+                      entity_id: input_boolean.heating_peak_paused
+          - conditions:
+              - condition: template
+                value_template: '{{ raw_pending != '''' }}'
+            sequence: []
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {{ is_night and current_temp > 14.5 and keep_reason != 'night'
+                  }}
+            sequence:
+              - event: heating_command
+                event_data:
+                  op: ask_shutdown
+                  reason: night
+                  title: 🌙 Night Silence
+                  message: >-
+                    Night silence (23:00). Heating is ON, house {{ current_temp
+                    }}°C.
+                  deadline_ts: '{{ now_ts + 1200 }}'
+          - conditions:
+              - condition: template
+                value_template: |-
+                  {{ current_hour_dec >= 16.0 and current_hour_dec < 19.5
+                     and current_temp > 14.5 and keep_reason != 'peak'
+                     and not (heat_through_peak and battery_soc_valid) }}
+            sequence:
+              - event: heating_command
+                event_data:
+                  op: ask_shutdown
+                  reason: peak
+                  title: 🛑 Peak Tariff
+                  message: >-
+                    {% if current_hour_dec < 16.5 %}Peak tariff (38p/kWh) starts
+                    at 16:30 and heating is ON.{% else %}Heating is ON during
+                    peak tariff (38p/kWh).{% endif %}
+                  deadline_ts: >-
+                    {{ as_timestamp(today_at('16:30')) if current_hour_dec <
+                    16.5 else now_ts + 900 }}
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {{ heat_through_peak and battery_soc_valid and
+                  current_hour_dec >= 16.5 and current_hour_dec < 19.25
+                     and keep_reason != 'peak_battery' and peak_battery_short }}
+            sequence:
+              - event: heating_command
+                event_data:
+                  op: ask_shutdown
+                  reason: peak_battery
+                  title: 🔋 Battery running low in peak
+                  message: >-
+                    Heat through peak: the battery has ~{{ peak_batt_kwh }} kWh
+                    left (≈{{ (peak_batt_kwh / peak_load_kw * 60) | round(0) |
+                    int }} min at ~{{ peak_load_kw }} kW). Pause heating until
+                    19:30 so it doesn't run at 38p? It resumes automatically at
+                    19:30.
+                  deadline_ts: '{{ now_ts + 900 }}'
+      - stop: Heating running; offset sync is holding equilibrium.
+  # --- not heating: should it propose a start? --------------------------------
+  - condition: template
+    value_template: '{{ trig in [''routine_eval'', ''manual'', ''override_changed''] }}'
+  - condition: template
+    value_template: '{{ proposal_until_ts <= now_ts }}'
+  - condition: template
+    value_template: '{{ minutes_since_stop >= 45 or current_temp < 16.5 }}'
+  - condition: template
+    value_template: '{{ needs_heat }}'
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ not override_on and is_solar_window and predicted_peak >= 18.0
+              and not needs_prepeak_topup }}
+        sequence:
+          - if:
+              - condition: state
+                entity_id: input_boolean.spam_guard_solar_skip
+                state: 'off'
+            then:
+              - action: notify.notify
+                data:
+                  message: >-
+                    ☀️ Heating skipped. Current {{ current_temp }}°C + passive
+                    solar will reach ~{{ predicted_peak }}°C. Allowing house to
+                    coast.
+                  data:
+                    tag: heating_proposal
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.spam_guard_solar_skip
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ not override_on and not is_solar_window and not is_night and
+              projected_temp_bedtime >= 18.0 and current_temp >= 18.5 }}
+        sequence:
+          - if:
+              - condition: state
+                entity_id: input_boolean.spam_guard_abort_skip
+                state: 'off'
+            then:
+              - action: notify.notify
+                data:
+                  message: >-
+                    🌙 Evening Coasting: House is warm ({{ current_temp }}°C)
+                    and will drift to ~{{ projected_temp_bedtime }}°C by bed.
+                    Skipping heat.
+                  data:
+                    tag: heating_proposal
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.spam_guard_abort_skip
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ not override_on and current_hour_dec >= 7.5 and
+              current_hour_dec < 14.5 and battery_soc < 90.0
+                 and solcast_remaining >= morning_base_load_kwh and safe_to_hold_for_solar and not needs_prepeak_topup }}
+        sequence:
+          - if:
+              - condition: state
+                entity_id: input_boolean.spam_guard_solar_skip
+                state: 'off'
+            then:
+              - action: notify.notify
+                data:
+                  message: >-
+                    ☀️ Solar Arbitrage Hold: {% if not pv_can_sustain_heating
+                    %}PV ({{ avg_pv_kw }}kW) too weak for direct heating ({{
+                    estimated_ashp_kw }}kW).{% else %}PV is strong, but battery
+                    is low ({{ battery_soc | int }}%) & house is warm.{% endif
+                    %} Trickle charging battery for ~{{ hours_to_charge }}h.
+                    House safe to coast to ~{{ projected_temp_at_1930_after_hold
+                    }}°C by 19:30.
+                  data:
+                    tag: heating_proposal
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.spam_guard_solar_skip
+      - conditions:
+          - condition: template
+            value_template: '{{ needs_prepeak_topup and not can_complete_bank }}'
+        sequence:
+          - if:
+              - condition: state
+                entity_id: input_boolean.spam_guard_abort_skip
+                state: 'off'
+            then:
+              - action: notify.notify
+                data:
+                  message: >-
+                    ⏸️ Pre-peak top-up deferred. Projected at 19:30: {{
+                    projected_temp_1930 }}°C. Needed: {{ total_cycle_hours }}h,
+                    available: {{ time_to_peak | round(1) }}h.
+                  data:
+                    tag: heating_proposal
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.spam_guard_abort_skip
+      - conditions:
+          - condition: template
+            value_template: '{{ fog_hold }}'
+        sequence:
+          - event: heating_command
+            event_data:
+              op: propose
+              kind: fog
+              reason: Fog hold overridden. {{ trigger_reason }}
+              message: >-
+                ⏸️ Heating held: defrost risk high ({{ live_outdoor }}°C / {{
+                current_humidity | round(0) }}%). House {{ current_temp }}°C,
+                target {{ dynamic_target_temp }}°C. Heat anyway?
+    default:
+      - action: persistent_notification.create
+        data:
+          notification_id: heating_proposal_log
+          title: 📉 Heating Diagnostics
+          message: >-
+            {% if current_hour_dec >= 7.5 and current_hour_dec < 16.5 %} Target:
+            {{ dynamic_target_temp }}°C (Proj. at 16:30 cutoff: {{
+            projected_temp_1630_heating }}°C | Offset: {{ dynamic_daikin_offset
+            }}). 📍 Reason: {{ trigger_reason }} 🏠 Temps: Avg {{ current_temp
+            }}°C | Coldest room: {{ room_temp }}°C | Outdoor: {{ live_outdoor }}°C
+            ({{ current_humidity | round(0) }}% RH). 📉 If Coasting: Drifts to
+            ~{{ projected_temp_2h }}°C in 2h. ☀️ PV: {{ avg_pv_kw }} kW avg |
+            ASHP Est: {{ estimated_ashp_kw }} kW | 🔋 Bat: {{ battery_soc |
+            round(0) }}% (~{{ battery_runway_hours }}h). {% if
+            pv_can_sustain_heating %}💡 PV is strong enough for direct
+            heating.{% elif safe_to_hold_for_solar %}💡 PV too weak for direct
+            heat. Reject to trickle-charge battery.{% else %}💡 Cold day / Low
+            Solar: heating is the priority.{% endif %} {% else %} Target: {{
+            dynamic_target_temp }}°C (Proj. at 23:00 cutoff: {{
+            projected_temp_2300_heating }}°C | Offset: {{ dynamic_daikin_offset
+            }}). 📍 Reason: {{ trigger_reason }} 🏠 Temps: Avg {{ current_temp
+            }}°C | Coldest room: {{ room_temp }}°C | Outdoor: {{ live_outdoor }}°C
+            ({{ current_humidity | round(0) }}% RH). 📉 If Coasting: ~{{
+            projected_temp_bedtime }}°C by 23:00 / ~{{ projected_temp_morning
+            }}°C by 7:30 (overnight low {{ overnight_low }}°C). 🔋 Bat: {{
+            battery_soc | round(0) }}% (~{{ battery_runway_hours }}h runway) |
+            ASHP Est: {{ estimated_ashp_kw }} kW. 💡 {% if battery_runway_hours
+            >= time_to_bedtime %}Battery covers full evening run.{% elif
+            battery_runway_hours > 0.5 %}Battery covers ~{{ battery_runway_hours
+            }}h; remainder from grid.{% else %}Battery near reserve; run will
+            draw from grid.{% endif %} {% endif %} 🔭 Base deficit {{
+            temp_deficit }}°C | Coldest room deficit {{ room_deficit }}°C.
+      - event: heating_command
+        event_data:
+          op: propose
+          kind: approve
+          reason: '{{ trigger_reason }}'
+          message: >-
+            📉 {{ trigger_reason }} Target {{ dynamic_target_temp }}°C (Offset
+            {{ dynamic_daikin_offset }}). {% if current_hour_dec >= 16.5 or
+            current_hour_dec < 7.5 %}Coasting hits ~{{ projected_temp_morning
+            }}°C by 7:30am (Bat: ~{{ battery_runway_hours }}h).{% else %}Coasting
+            hits ~{{ projected_temp_2h }}°C in 2h.{% endif %} Approve heating?
+mode: queued
+max: 10
+variables:
+  trig: '{{ trigger.id | default(''manual'') }}'
+  now_ts: '{{ as_timestamp(now()) }}'
+  is_heating: '{{ is_state(''binary_sensor.heating_call_active'', ''on'') }}'
+  raw_pending: >-
+    {%- set s = states('input_text.heating_pending_shutdown') -%} {{ '' if s in
+    ['unknown', 'unavailable'] else s }}
+  keep_reason: >-
+    {%- set s = states('input_text.heating_keep_reason') -%} {{ '' if s in
+    ['unknown', 'unavailable'] else s }}
+  deadline_ts: '{{ as_timestamp(states(''input_datetime.heating_shutdown_deadline''), 0) }}'
+  proposal_until_ts: '{{ as_timestamp(states(''input_datetime.heating_proposal_until''), 0) }}'
+  minutes_since_stop: >-
+    {{ ((now_ts - as_timestamp(states('input_datetime.heating_last_stop'), 0)) /
+    60) | round(0) }}
+  current_temp: '{{ states(''sensor.house_average_temperature'') | float(17.5) }}'
+  room_temp: '{{ states(''sensor.coldest_room_temperature'') | float(14.0) }}'
+  outdoor_temp: '{{ states(''sensor.average_outdoor_temp_24h'') | float(10.0) }}'
+  live_outdoor: >-
+    {{ states('sensor.altherma_climatecontrol_outdoor_temperature') |
+    float(10.0) }}
+  current_humidity: '{{ state_attr(''weather.home_forecast'', ''humidity'') | float(50) }}'
+  wind_speed: >-
+    {{ state_attr('weather.home_forecast', 'wind_speed') | float(0.0)
+    }}
+  current_hour_dec: '{{ now().hour + (now().minute / 60) }}'
+  overnight_low: '{{ states(''sensor.heating_forecast_overnight_low'') | float(live_outdoor) }}'
+  overnight_avg_temp: '{{ ((live_outdoor + overnight_low) / 2) | round(1) }}'
+  solcast_remaining: >-
+    {{ states('sensor.solcast_pv_forecast_forecast_remaining_today') |
+    float(0.0) }}
+  battery_soc: '{{ states(''sensor.sunsynk_battery_soc'') | float(100.0) }}'
+  battery_kwh_deficit: '{{ [((100.0 - battery_soc) / 100.0) * 9.6, 0.0] | max | round(2) }}'
+  usable_battery_kwh: '{{ [((battery_soc - 15.0) / 100.0) * 9.6, 0.0] | max | round(2) }}'
+  morning_base_load_kwh: 1.0
+  settle_hours: 1
+  damp_penalty: '{{ 1.15 if current_humidity > 85.0 else 1.0 }}'
+  wind_multiplier: '{{ 1.1 if wind_speed > 25.0 else 1.0 }}'
+  loss_k: '{{ (0.028 * wind_multiplier) | round(4) }}'
+  night_loss_k: '{{ (0.028 * wind_multiplier * damp_penalty) | round(4) }}'
+  raw_trend: '{{ states(''sensor.house_heat_loss_rate'') | float(0.0) }}'
+  theoretical_loss: '{{ ((outdoor_temp - current_temp) * loss_k) | round(3) }}'
+  night_theoretical_loss: '{{ ((overnight_avg_temp - current_temp) * night_loss_k) | round(3) }}'
+  smart_trend: >-
+    {% if current_hour_dec >= 18.5 %}{{ night_theoretical_loss }}{% elif
+    raw_trend > 0 and (current_hour_dec >= 15.0 or solcast_remaining < 0.5) %}{{
+    theoretical_loss }}{% else %}{{ raw_trend }}{% endif %}
+  is_solar_window: '{{ current_hour_dec >= 8.0 and current_hour_dec <= 16.5 }}'
+  passive_solar_gain_rate: >-
+    {% if is_solar_window and solcast_remaining > 0 %}{{ [(solcast_remaining *
+    0.035), 0.0] | max | round(3) }}{% else %}0.0{% endif %}
+  net_thermal_velocity: '{{ ((smart_trend | float(0)) + passive_solar_gain_rate) | round(3) }}'
+  projected_temp_2h: '{{ (current_temp + ((net_thermal_velocity | float(0)) * 2)) | round(2) }}'
+  passive_gain: >-
+    {% if is_solar_window %}{{ [((solcast_remaining * 0.14) + ((outdoor_temp -
+    10.0) * 0.1)), 0.0] | max | round(2) }}{% else %}0.0{% endif %}
+  predicted_peak: '{{ (projected_temp_2h + passive_gain) | round(2) }}'
+  is_latent_boost_window: '{{ outdoor_temp >= 7.0 and current_humidity >= 80.0 }}'
+  humidity_speed_bonus: '{{ 0.15 if is_latent_boost_window else 0.0 }}'
+  fog_hold: |-
+    {{ live_outdoor < 6.0 and current_humidity > 85.0 and current_temp >= 16.0
+       and not is_state_attr('sensor.heating_macro_trend_3d', 'suppress_fog_holds', true) }}
+  dynamic_target_temp: '{{ states(''sensor.heating_dynamic_target'') | float(19) }}'
+  override_on: '{{ is_state(''input_boolean.heating_target_override'', ''on'') }}'
+  dynamic_daikin_offset: '{{ states(''sensor.heating_start_offset'') | int(0) }}'
+  temp_deficit: '{{ (dynamic_target_temp - current_temp) | round(2) }}'
+  room_deficit: '{{ (dynamic_target_temp - room_temp) | round(2) }}'
+  effective_deficit: >-
+    {% set solar_lift = (passive_solar_gain_rate * 3) %} {% if (current_temp +
+    solar_lift) < 17.5 %}{{ [dynamic_target_temp - current_temp, 0.0] | max |
+    round(2) }}{% else %}{{ [dynamic_target_temp - (current_temp + solar_lift),
+    0.0] | max | round(2) }}{% endif %}
+  # Weather curve (fictional): 45 °C leaving water at -2 °C outside, 30 °C at 16 °C.
+  target_lwt: >-
+    {% set slope = (30.0 - 45.0) / (16.0 - (-2.0)) %} {% set base_lwt = 45.0 +
+    ((live_outdoor - (-2.0)) * slope) %} {% set off =
+    state_attr('climate.altherma_leaving_water_offset', 'temperature') |
+    float(0) %} {{ [[base_lwt + off, 25.0] | max, 52.0] | min | round(1) }}
+  gross_heating_rate: '{{ ([target_lwt - current_temp, 5.0] | max * 0.02) | round(3) }}'
+  envelope_loss_rate: >-
+    {{ ([current_temp - live_outdoor, 0.0] | max * 0.015 * wind_multiplier *
+    damp_penalty) | round(3) }}
+  net_speed: >-
+    {{ [gross_heating_rate - envelope_loss_rate + humidity_speed_bonus, 0.08] |
+    max | round(3) }}
+  hours_needed: '{{ (effective_deficit / net_speed) | round(2) }}'
+  total_cycle_hours: '{{ (hours_needed + settle_hours) | round(2) }}'
+  time_to_peak: '{{ [16.5 - current_hour_dec, 0.0] | max }}'
+  projected_temp_1630_heating: >-
+    {{ [current_temp + (time_to_peak * net_speed), dynamic_target_temp] | min |
+    round(1) }}
+  projected_temp_1930: >-
+    {{ (current_temp + (time_to_peak * net_thermal_velocity) + (3.0 *
+    (smart_trend | float(0)))) | round(2) }}
+  in_afternoon: '{{ current_hour_dec >= 12.5 and current_hour_dec < 16.5 }}'
+  needs_prepeak_topup: '{{ in_afternoon and projected_temp_1930 < 17.0 }}'
+  can_complete_bank: '{{ time_to_peak >= total_cycle_hours }}'
+  cool_ref: >-
+    {{ overnight_avg_temp if (current_hour_dec >= 16.5 or current_hour_dec <
+    7.5) else outdoor_temp }}
+  cool_k: >-
+    {{ night_loss_k if (current_hour_dec >= 16.5 or current_hour_dec < 7.5) else
+    loss_k }}
+  time_to_bedtime: >-
+    {{ 0.0 if current_hour_dec < 7.5 else [23.0 - current_hour_dec, 0.0] | max
+    }}
+  projected_temp_bedtime: >-
+    {{ (cool_ref + (current_temp - cool_ref) * e ** (-cool_k * time_to_bedtime))
+    | round(1) }}
+  projected_temp_2300_heating: >-
+    {{ [current_temp + (time_to_bedtime * net_speed), dynamic_target_temp] | min
+    | round(1) }}
+  time_to_morning: >-
+    {% if current_hour_dec >= 16.5 %}{{ 31.5 - current_hour_dec }}{% elif
+    current_hour_dec < 7.5 %}{{ 7.5 - current_hour_dec }}{% else %}0.0{% endif
+    %}
+  projected_temp_morning: >-
+    {{ (cool_ref + (current_temp - cool_ref) * e ** (-cool_k * time_to_morning))
+    | round(1) }}
+  will_need_heat_evening: >-
+    {{ projected_temp_bedtime < 17.5 or projected_temp_morning < 17.0 or
+    current_temp < 17.5 or projected_temp_2h < 17.0 }}
+  avg_pv_kw: >-
+    {{ (solcast_remaining / ([16.5 - current_hour_dec, 0.1] | max)) | round(2)
+    }}
+  estimated_ashp_kw: >-
+    {{ [0.9 + (temp_deficit * 0.3) + (0.5 if live_outdoor < 5.0 else 0.0), 2.4]
+    | min | round(2) }}
+  battery_runway_hours: '{{ (usable_battery_kwh / (estimated_ashp_kw + 0.5)) | round(1) }}'
+  pv_can_sustain_heating: '{{ avg_pv_kw >= estimated_ashp_kw }}'
+  prefer_battery_charge: >-
+    {{ (not pv_can_sustain_heating) or (battery_soc < 40 and temp_deficit < 1.0)
+    }}
+  hours_to_charge: >-
+    {{ [battery_kwh_deficit / ([avg_pv_kw * 0.7, 0.1] | max), 0.0] | max |
+    round(1) }}
+  projected_temp_at_solar_start: >-
+    {{ (current_temp + (hours_to_charge * (smart_trend | float(0)))) | round(1)
+    }}
+  available_heating_hours: '{{ [16.5 - (current_hour_dec + hours_to_charge), 0.0] | max | round(1) }}'
+  projected_temp_at_1930_after_hold: >-
+    {{ (projected_temp_at_solar_start + (available_heating_hours * net_speed) +
+    (3.0 * (smart_trend | float(0)))) | round(1) }}
+  safe_to_hold_for_solar: >-
+    {{ prefer_battery_charge and projected_temp_at_solar_start >= 16.0 and
+    projected_temp_at_1930_after_hold >= 17.0 }}
+  is_night: '{{ current_hour_dec >= 23.0 or current_hour_dec < 7.5 }}'
+  needs_heat: |-
+    {{ needs_prepeak_topup
+       or (current_hour_dec >= 7.5 and current_hour_dec < 12.5 and projected_temp_2h < 17.5 and current_temp < dynamic_target_temp - 0.3)
+       or (current_hour_dec >= 19.5 and current_hour_dec < 23.0 and will_need_heat_evening and current_temp < dynamic_target_temp - 0.3)
+       or (is_night and current_temp < 13.5)
+       or (override_on and current_hour_dec >= 7.5 and current_hour_dec < 16.5 and current_temp < dynamic_target_temp - 0.3)
+       or (override_on and current_hour_dec >= 19.5 and current_hour_dec < 23.0 and current_temp < dynamic_target_temp - 0.3) }}
+  trigger_reason: >-
+    {% if override_on %}Comfort override: {{ dynamic_target_temp }}°C
+    requested.{% elif needs_prepeak_topup %}Pre-peak top-up: house would drop
+    below 17°C by 19:30.{% elif is_night %}Night floor: house below 13.5°C.{%
+    elif current_hour_dec >= 19.5 %}Evening recovery to prevent dropping below
+    17°C before morning.{% elif current_hour_dec >= 7.5 and current_hour_dec <
+    12.5 %}Morning lift to recover overnight heat loss.{% else %}Routine deficit
+    recovery to maintain {{ dynamic_target_temp }}°C.{% endif %}
+  heat_through_peak: '{{ is_state(''input_boolean.heating_through_peak'', ''on'') }}'
+  battery_soc_valid: '{{ states(''sensor.sunsynk_battery_soc'') | is_number }}'
+  peak_batt_kwh: '{{ ([battery_soc - 15, 0] | max / 100 * 9.6 * 0.9) | round(2) }}'
+  peak_load_kw: |-
+    {%- set raw = states('sensor.home_load_avg_30m') | float(0) -%}
+    {%- set kw = raw / 1000 if raw > 50 else raw -%}
+    {{ (kw if kw > 0.3 else 1.6) | round(2) }}
+  peak_hours_left: '{{ [19.5 - ([current_hour_dec, 16.5] | max), 0] | max }}'
+  peak_battery_short: '{{ peak_batt_kwh < peak_load_kw * 0.75 }}'

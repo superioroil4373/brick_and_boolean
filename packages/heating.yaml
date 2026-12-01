@@ -1,0 +1,399 @@
+# =============================================================================
+# HEATING PACKAGE: Master Smart Climate & Battery Optimisation (v4)
+#
+# All times, tariffs, temperatures, delays and thresholds in this repository
+# are fictional examples. Entity names for rooms and the weather location are
+# generic placeholders: point them at your own sensors.
+#
+# Install: save as /config/packages/heating.yaml and make sure
+# configuration.yaml contains:
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# Design rules:
+#   * Nothing in here starts heating unless you approve it, or you flip
+#     heat_now / free_energy_overdrive yourself.
+#   * Heating is never stopped for reaching the target. A feedback controller
+#     reads the house temperature AND its rate of change every 30 min and
+#     nudges the Daikin offset up or down until it settles at equilibrium.
+#   * Automatic shutdowns only happen at PEAK TARIFF and NIGHT SILENCE. You
+#     are asked first, and it only shuts down if you don't answer in time.
+#   * Free Energy Overdrive lasts 90 min and pushes the house towards 22.5 °C.
+#     DHW is NOT handled here: the hot water automation owns the tank
+#     (incl. its free-energy boost). The Daikin heats the tank first, then the
+#     house. When the timer ends, heating CARRIES ON at the normal target and
+#     the controller steps the offset back down.
+#   * Automations live in the UI (Settings > Automations) so they can be
+#     updated by pasting YAML, no restart.
+#   * There are no wait_for_trigger steps. Prompts set a pending state and the
+#     same automation handles the button taps.
+# =============================================================================
+
+input_text:
+  heating_pending_shutdown:
+    name: Heating pending shutdown (reason code)
+    max: 32
+  heating_keep_reason:
+    name: Heating keep-on override (reason code)
+    max: 32
+  heating_proposal_reason:
+    name: Heating pending proposal (reason)
+    max: 255
+
+input_boolean:
+  # Master switch. Created OFF on first install: switch it ON afterwards.
+  heating_system_active:
+    name: Heating system active (master)
+    icon: mdi:radiator
+  # Notification de-duplication, reset at midnight.
+  spam_guard_solar_skip:
+    name: Spam guard - solar skip
+  spam_guard_abort_skip:
+    name: Spam guard - coast / defer
+  # Comfort override (visitors, babies...): while ON, the target is the
+  # "Comfort override target" dial instead of the automatic target.
+  heating_target_override:
+    name: Comfort override
+    icon: mdi:account-heart
+  # Experiment: keep heating running through the peak on battery. The battery
+  # plan reserves charge for it; heating is only paused (with a prompt) if the
+  # battery won't last until the peak ends.
+  heating_through_peak:
+    name: Heat through peak
+    icon: mdi:battery-heart
+  # Internal: heating was paused in the peak because the battery ran low;
+  # it resumes automatically when the peak ends.
+  heating_peak_paused:
+    name: Heating paused for peak (auto-resume)
+    icon: mdi:pause-circle
+
+input_number:
+  # COLDEST ROOM: how far below the current target the house's coldest room may
+  # sit before the controller protects it. Starts at its minimum on first
+  # install: set it once, e.g. 1.0 °C.
+  heating_coldest_room_lag:
+    name: Coldest room may lag by
+    min: 0.5
+    max: 3
+    step: 0.5
+    mode: slider
+    unit_of_measurement: "°C"
+    icon: mdi:home-thermometer
+  # NIGHT SETBACK: how much cooler between the two night times below.
+  heating_night_setback:
+    name: Night setback
+    min: 0
+    max: 3
+    step: 0.5
+    mode: slider
+    unit_of_measurement: "°C"
+    icon: mdi:weather-night
+  # HOT WATER: everyday tank target and reheat margin.
+  dhw_target_temp:
+    name: Hot water target
+    min: 40
+    max: 55
+    step: 1
+    mode: slider
+    unit_of_measurement: "°C"
+    icon: mdi:water-boiler
+  dhw_reheat_hysteresis:
+    name: Hot water reheat margin
+    min: 1
+    max: 10
+    step: 1
+    mode: slider
+    unit_of_measurement: "°C"
+    icon: mdi:arrow-collapse-down
+  # EVERYDAY target. The automatic target never goes above this (mild days
+  # take 0.5-1.5 °C off it).
+  heating_base_target:
+    name: Everyday heating target
+    min: 17.5
+    max: 21
+    step: 0.5
+    mode: slider
+    unit_of_measurement: "°C"
+    icon: mdi:thermostat
+  # Comfort override dial (used while heating_target_override is ON).
+  heating_override_target:
+    name: Comfort override target
+    min: 17.5
+    max: 23.5
+    step: 0.5
+    mode: slider
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer-plus
+
+input_datetime:
+  # Night setback window (time only). Equal times = setback off.
+  heating_night_start:
+    name: Night setback starts
+    has_date: false
+    has_time: true
+  heating_night_end:
+    name: Night setback ends
+    has_date: false
+    has_time: true
+  heating_shutdown_deadline:
+    name: Heating shutdown deadline
+    has_date: true
+    has_time: true
+  heating_proposal_until:
+    name: Heating proposal valid until / snooze until
+    has_date: true
+    has_time: true
+  heating_last_offset_change:
+    name: Heating last offset change
+    has_date: true
+    has_time: true
+  heating_last_defrost:
+    name: Heating last suspected defrost
+    has_date: true
+    has_time: true
+  heating_last_stop:
+    name: Heating last stop
+    has_date: true
+    has_time: true
+
+counter:
+  heating_defrosts_today:
+    name: Suspected defrosts today
+    icon: mdi:snowflake-melt
+    step: 1
+
+timer:
+  heating_free_energy:
+    name: Free Energy Overdrive
+    duration: "01:30:00"
+    restore: true
+
+sensor:
+  # Temperature change over a rolling window: the "rate of change" the
+  # controllers read. (statistics, not derivative: derivative can freeze on its
+  # last value when the source stops changing.)
+  - platform: statistics
+    name: House Temperature Change 60m
+    unique_id: house_temperature_change_60m
+    entity_id: sensor.house_average_temperature
+    state_characteristic: change
+    max_age:
+      minutes: 60
+    sampling_size: 500
+    keep_last_sample: true
+    precision: 2
+  # Highest leaving-water temperature in the last 30 min, to spot sudden drops.
+  - platform: statistics
+    name: Leaving Water Max 30m
+    unique_id: leaving_water_max_30m
+    entity_id: sensor.heating_leaving_water_temperature
+    state_characteristic: value_max
+    max_age:
+      minutes: 30
+    sampling_size: 200
+    keep_last_sample: true
+    precision: 1
+  - platform: statistics
+    name: Coldest Room Temperature Change 60m
+    unique_id: coldest_room_temperature_change_60m
+    entity_id: sensor.coldest_room_temperature
+    state_characteristic: change
+    max_age:
+      minutes: 60
+    sampling_size: 500
+    keep_last_sample: true
+    precision: 2
+  - platform: statistics
+    name: Coldest Room Temperature Change 30m
+    unique_id: coldest_room_temperature_change_30m
+    entity_id: sensor.coldest_room_temperature
+    state_characteristic: change
+    max_age:
+      minutes: 30
+    sampling_size: 500
+    keep_last_sample: true
+    precision: 2
+
+template:
+  # ---------------------------------------------------------------------------
+  # Forecast sensors built from a weather integration (refreshed every 30 min
+  # and at start-up).
+  - trigger:
+      - trigger: time_pattern
+        minutes: /30
+      - trigger: homeassistant
+        event: start
+    action:
+      - action: weather.get_forecasts
+        target:
+          entity_id: weather.home_forecast
+        data:
+          type: daily
+        response_variable: daily
+      - action: weather.get_forecasts
+        target:
+          entity_id: weather.home_forecast
+        data:
+          type: hourly
+        response_variable: hourly
+        continue_on_error: true
+    sensor:
+      - name: Heating Forecast Today High
+        unique_id: heating_forecast_today_high
+        unit_of_measurement: "°C"
+        state: >-
+          {%- set fc = daily['weather.home_forecast'].forecast -%}
+          {%- set ns = namespace(v=none) -%}
+          {%- for f in fc -%}
+            {%- if ns.v is none and (f.datetime | as_datetime | as_local).date() == now().date() -%}{%- set ns.v = f.temperature -%}{%- endif -%}
+          {%- endfor -%}
+          {{ ns.v if ns.v is not none else fc[0].temperature }}
+      # Lowest temperature in the next 15 hours (hourly forecast), falling back
+      # to tomorrow's daily low. Used for the overnight cooling projections.
+      - name: Heating Forecast Overnight Low
+        unique_id: heating_forecast_overnight_low
+        unit_of_measurement: "°C"
+        state: >-
+          {%- if hourly is defined and hourly['weather.home_forecast'] is defined
+                and hourly['weather.home_forecast'].forecast | count > 0 -%}
+            {{ hourly['weather.home_forecast'].forecast[:15] | map(attribute='temperature') | min }}
+          {%- else -%}
+            {%- set fc = daily['weather.home_forecast'].forecast -%}
+            {%- set tdate = (now() + timedelta(days=1)).date() -%}
+            {%- set ns = namespace(v=none) -%}
+            {%- for f in fc -%}
+              {%- if ns.v is none and (f.datetime | as_datetime | as_local).date() == tdate -%}{%- set ns.v = f.templow -%}{%- endif -%}
+            {%- endfor -%}
+            {{ ns.v if ns.v is not none else fc[1].templow }}
+          {%- endif -%}
+      # Lowest forecast outdoor temperature in the next 3 hours. The offset
+      # controller uses it to act BEFORE a cold spell reaches the house.
+      - name: Heating Forecast Outdoor Next 3h
+        unique_id: heating_forecast_outdoor_next_3h
+        unit_of_measurement: "°C"
+        state: >-
+          {%- if hourly is defined and hourly['weather.home_forecast'] is defined
+                and hourly['weather.home_forecast'].forecast | count > 0 -%}
+            {{ hourly['weather.home_forecast'].forecast[:3] | map(attribute='temperature') | min }}
+          {%- else -%}unknown{%- endif -%}
+
+  # ---------------------------------------------------------------------------
+  - binary_sensor:
+      # Suspected DEFROST: the leaving water has dropped 5 °C+ below its 30-min
+      # peak while it's cold outside, the heating has been running a while and
+      # no tank reheat is involved.
+      - name: Heating Defrost Suspected
+        unique_id: heating_defrost_suspected
+        state: >-
+          {%- set lwt = states('sensor.heating_leaving_water_temperature') | float(none) -%}
+          {%- set peak = states('sensor.leaving_water_max_30m') | float(none) -%}
+          {%- set out = states('sensor.altherma_climatecontrol_outdoor_temperature') | float(10) -%}
+          {%- set call = states.binary_sensor.heating_call_active -%}
+          {%- set dhw = states.binary_sensor.altherma_dhw_active -%}
+          {{ lwt is not none and peak is not none and (peak - lwt) >= 5
+             and out <= 6
+             and call is not none and call.state == 'on'
+             and (now() - call.last_changed).total_seconds() > 1500
+             and dhw is not none and dhw.state == 'off'
+             and (now() - dhw.last_changed).total_seconds() > 1500 }}
+      # Single definition of "the thermostat is calling for heat".
+      - name: Heating Call Active
+        unique_id: heating_call_active
+        state: >-
+          {{ states('climate.thermostat') not in ['off', 'unavailable', 'unknown']
+             and state_attr('climate.thermostat', 'temperature') | float(0) > 15 }}
+
+      # ON while the tank is being reheated. The hot water automation only
+      # switches DHW to heat_pump when it wants a reheat and back to off at
+      # target, so the mode alone is a reliable signal.
+      - name: Altherma DHW Active
+        unique_id: altherma_dhw_active
+        state: >-
+          {{ states('water_heater.altherma') not in ['off', 'unknown', 'unavailable'] }}
+
+  - sensor:
+      # Leaving water temperature, as reported by the Daikin integration.
+      - name: Heating Leaving Water Temperature
+        unique_id: heating_leaving_water_temperature
+        unit_of_measurement: "°C"
+        state: "{{ state_attr('climate.altherma_leaving_water_offset', 'current_temperature') }}"
+        availability: "{{ state_attr('climate.altherma_leaving_water_offset', 'current_temperature') is number }}"
+      # OFFSET LIMITS: the one place to tune them.
+      #   max_offset / min_offset: overall range the Daikin may be set to.
+      # State = highest offset allowed RIGHT NOW (fin protection, every mode):
+      #   fin-frost band just around freezing        -> never positive (max 0)
+      #   wet (high humidity) when it's cold         -> never positive (max 0)
+      # The weather curve sets the baseline; in the frost zone the offset may
+      # only trim it down, never push above it.
+      - name: Heating Offset Cap
+        unique_id: heating_offset_cap
+        state: >-
+          {%- set max_offset = 3 -%}
+          {%- set out = states('sensor.altherma_climatecontrol_outdoor_temperature') | float(5) -%}
+          {%- set rh = state_attr('weather.home_forecast', 'humidity') | float(50) -%}
+          {{ 0 if (out <= 6 and (out >= -1 or rh >= 80)) else max_offset }}
+        attributes:
+          min_offset: "{{ -3 }}"
+          max_offset: "{{ 3 }}"
+
+      # Single source of truth for the target.
+      - name: Heating Dynamic Target
+        unique_id: heating_dynamic_target
+        unit_of_measurement: "°C"
+        state: >-
+          {%- set tmax = states('sensor.heating_forecast_today_high') | float(12) -%}
+          {%- set mild = 1.5 if tmax >= 14 else (1.0 if tmax >= 12 else (0.5 if tmax >= 10 else 0.0)) -%}
+          {%- set dial = states('input_number.heating_base_target') | float(19) -%}
+          {%- set base = dial + states('sensor.heating_macro_trend_3d') | float(0) -%}
+          {%- set n = now().strftime('%H:%M:%S') -%}
+          {%- set ns_ = states('input_datetime.heating_night_start') -%}
+          {%- set ne_ = states('input_datetime.heating_night_end') -%}
+          {%- set valid = ns_ not in ['unknown', 'unavailable', ''] and ne_ not in ['unknown', 'unavailable', ''] and ns_ != ne_ -%}
+          {%- set night = valid and ((n >= ns_ or n < ne_) if ns_ > ne_ else (ns_ <= n < ne_)) -%}
+          {%- set setback = states('input_number.heating_night_setback') | float(0) if night else 0 -%}
+          {%- if is_state('input_boolean.heating_target_override', 'on') -%}
+            {{ states('input_number.heating_override_target') | float(19.5) | round(1) }}
+          {%- else -%}
+            {{ ([base - mild, dial] | min - setback) | round(1) }}
+          {%- endif -%}
+        attributes:
+          night_setback_active: >-
+            {%- set n = now().strftime('%H:%M:%S') -%}
+            {%- set ns_ = states('input_datetime.heating_night_start') -%}
+            {%- set ne_ = states('input_datetime.heating_night_end') -%}
+            {%- set valid = ns_ not in ['unknown', 'unavailable', ''] and ne_ not in ['unknown', 'unavailable', ''] and ns_ != ne_ -%}
+            {{ valid and states('input_number.heating_night_setback') | float(0) > 0
+               and not is_state('input_boolean.heating_target_override', 'on')
+               and ((n >= ns_ or n < ne_) if ns_ > ne_ else (ns_ <= n < ne_)) }}
+
+      # STARTING offset only: used the moment heating starts or Free Energy
+      # begins. From then on the offset controller adjusts it from feedback.
+      - name: Heating Start Offset
+        unique_id: heating_start_offset
+        state: >-
+          {%- set cur = states('sensor.house_average_temperature') | float(17.5) -%}
+          {%- set tgt = states('sensor.heating_dynamic_target') | float(19.5) -%}
+          {%- set room = states('sensor.coldest_room_temperature') | float(14) -%}
+          {%- set rtr = ((states('sensor.coldest_room_temperature_change_30m') | float(0)) * 2) -%}
+          {%- set cap = states('sensor.heating_offset_cap') | int(0) -%}
+          {%- set ceiling = [22.5, tgt + 1.0] | max -%}
+          {%- set lo = state_attr('sensor.heating_offset_cap', 'min_offset') | int(-3) -%}
+          {%- if is_state('input_boolean.free_energy_overdrive', 'on') -%}
+            {%- if cur < ceiling - 1.0 -%}{%- set final = 3 -%}
+            {%- elif cur < ceiling - 0.5 -%}{%- set final = 2 -%}
+            {%- elif cur < ceiling -%}{%- set final = 1 -%}
+            {%- elif cur < ceiling + 0.5 -%}{%- set final = -1 -%}
+            {%- else -%}{%- set final = -3 -%}{%- endif -%}
+          {%- else -%}
+            {%- set deficit = tgt - cur -%}
+            {%- set r_def = tgt - room -%}
+            {#- 0 = trust the weather curve; it is tuned to roughly match the house. -#}
+            {%- if deficit >= 1.5 -%}{%- set gear = 2 -%}
+            {%- elif deficit >= 0.8 -%}{%- set gear = 1 -%}
+            {%- elif deficit >= 0.2 -%}{%- set gear = 0 -%}
+            {%- elif deficit >= -0.3 -%}{%- set gear = -1 -%}
+            {%- else -%}{%- set gear = -2 -%}{%- endif -%}
+            {%- set r_boost = 1 if (deficit >= 0.4 and r_def >= 2.0 and rtr <= 0.05) else 0 -%}
+            {%- set final = gear + r_boost -%}
+          {%- endif -%}
+          {{ [[final, lo] | max, cap] | min | int }}

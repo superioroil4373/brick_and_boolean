@@ -42,7 +42,8 @@ actions:
                 daytime_deficit_kwh | round(1) }} kWh
 
                 **Peak Shield (04:30–16:30 floor): {{ peak_shield_soc }}%**:
-                reserves {{ peak_need_kwh | round(1) }} kWh for 16:30–19:30
+                reserves {{ peak_need_kwh | round(1) }} kWh for 16:30–19:30{% if
+                heat_through_peak %} WITH heating on{% endif %}
                 (your 7-day avg {{ peak_hist_kwh | round(2) }} kWh + 20 %
                 margin{% if cold %}, cold derating{% endif %}). Unlocks to 15%
                 at 16:30.
@@ -64,7 +65,7 @@ actions:
                 kWh).{% else %}⚡ Charge to {{ night_target }}% (expect ~{{
                 expected_morning_soc }}% by 04:30).{% endif %} Peak Shield {{
                 peak_shield_soc }}% ({{ peak_need_kwh | round(1) }} kWh for
-                16:30–19:30). {% if 0 < hours_on_battery < 12 %}Battery to ~{{
+                16:30–19:30{{ ' incl. heating' if heat_through_peak else '' }}). {% if 0 < hours_on_battery < 12 %}Battery to ~{{
                 shield_reached_at }}, then 26p.{% endif %} Approve?
               data:
                 tag: sunsynk_battery_plan
@@ -338,7 +339,11 @@ variables:
     {{ base_kw * 4 + (ashp_running_kw * ([23.0 - (now().hour + now().minute /
     60), 0] | max) if heating_on_now else 0) }}
   soc_at_night_start: '{{ [current_soc - evening_kwh / cap_kwh * 100, floor_soc] | max }}'
-  peak_need_kwh: '{{ ([peak_hist_kwh, base_kw * 3 + 0.3] | max) * 1.2 }}'
+  heat_through_peak: '{{ is_state(''input_boolean.heating_through_peak'', ''on'') }}'
+  peak_need_kwh: >-
+    {% if heat_through_peak %}{{ [peak_hist_kwh, base_kw * 3 + 0.5 +
+    ashp_running_kw * 3] | max * 1.1 }}{% else %}{{ ([peak_hist_kwh, base_kw * 3
+    + 0.3] | max) * 1.2 }}{% endif %}
   peak_shield_raw: '{{ floor_soc + peak_need_kwh / (cap_kwh * usable_factor) * 100 }}'
   daytime_load_kwh: '{{ base_kw * 12 + predicted_ashp_kwh * 0.65 }}'
   daytime_deficit_kwh: '{{ [daytime_load_kwh - pv_kwh * 0.9, 0] | max }}'
